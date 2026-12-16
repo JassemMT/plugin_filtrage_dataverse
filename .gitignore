@@ -1,0 +1,11 @@
+# Dossiers de compilation .NET
+[Bb]in/
+[Oo]bj/
+
+# Fichiers temporaires Visual Studio / VS Code
+.vs/
+.vscode/
+*.user
+*.suo
+*.userosscache
+*.sln.docstates
