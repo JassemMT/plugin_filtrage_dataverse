@@ -3,15 +3,13 @@
   <PropertyGroup>
     <TargetFramework>net462</TargetFramework>
     <LangVersion>latest</LangVersion>
-    <PowerAppsTargetsPath>$(MSBuildExtensionsPath)\Microsoft\VisualStudio\v$(VisualStudioVersion)\PowerApps</PowerAppsTargetsPath>
-    <AssemblyVersion>1.0.0.2</AssemblyVersion>
-    <FileVersion>1.0.0.2</FileVersion>
-    <ProjectTypeGuids>{4C25E9B5-9FA6-436c-8E19-B395D2A65FAF};{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}</ProjectTypeGuids>
+    <AssemblyVersion>1.0.0.3</AssemblyVersion>
+    <FileVersion>1.0.0.3</FileVersion>
     <GeneratePackageOnBuild>true</GeneratePackageOnBuild>
     <PackageId>PluginFiltrageDataverse</PackageId>
     <Version>1.1.0</Version>
     <Authors>Jassem</Authors>
-    <Description>Plug-in Dataverse Custom API (Hello World + requêtage/filtrage)</Description>
+    <Description>Plug-in Dataverse Custom API de requêtage et d'agrégation</Description>
   </PropertyGroup>
 
   <ItemGroup>
