@@ -8,7 +8,7 @@ Voir les mesures réelles (70 tirs sur 13 000 lignes) dans [docs/RAPPORT_COMPARA
 
 ## 1. Structure du dépôt
 
-* `QueryDataversePlugin.cs` — Plug-in principal (moteur FetchXML unifié : filtres, boucle serveur `PagingCookie` > 10k lignes, agrégations SQL).
+* `QueryDataversePlugin.cs` — Plug-in principal (100 % objets C# du SDK Dataverse : `QueryExpression`, `XrmAttributeExpression`, boucle serveur `PagingCookie` > 10k lignes). *(Une variante FetchXML est conservée sur la branche `fetchxml`.)*
 * `PluginFiltrageDataverse.csproj` — Configuration .NET Framework 4.6.2 générant le package `.nupkg`.
 * `docs/RAPPORT_COMPARATIF.md` — Synthèse du benchmark Power Apps Natif vs Plug-in C#.
 * `docs/BENCHMARK_BOUTONS.md` — Les 10 formules Power Fx permettant de rejouer le benchmark.
@@ -55,13 +55,13 @@ FilterJson: JSON({
     logic: "and";
     conditions: Table(
         { field: "new_villeduclient"; op: "eq"; value: "Lyon" };
-        { field: "new_chiffredaffaires"; op: "gt"; value: "350000" }
+        { field: "new_chiffredaffaires"; op: "gt"; value: "350000"; type: "money" }
     )
 })
 ```
 
 **Opérateurs (`op`)** : `eq` (`=`), `ne` (`<>`), `gt` (`>`), `ge` (`>=`), `lt` (`<`), `le` (`<=`), `contains`, `startswith`, `endswith`, `in` *(valeurs séparées par `,`)*, `null`, `notnull`.
-*(Pour une colonne Oui/Non, ajouter `type: "bool"` avec `"true"` ou `"false"`.)*
+**Types (`type`)** : `"string"` *(défaut)*, `"int"`, `"decimal"` / `"money"`, `"bool"`, `"date"`, `"guid"`.
 
 ### B. `DISTINCT`, `GROUP BY` & Agrégations SQL (`count`, `countdistinct`, `sum`, `avg`, `min`, `max`)
 

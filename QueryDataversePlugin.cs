@@ -6,7 +6,6 @@ using System.Linq;
 using System.Runtime.Serialization;
 using System.Runtime.Serialization.Json;
 using System.Text;
-using System.Xml.Linq;
 using Microsoft.Xrm.Sdk;
 using Microsoft.Xrm.Sdk.Query;
 
@@ -14,6 +13,7 @@ namespace PluginFiltrageDataverse
 {
     /// <summary>
     /// Plug-in générique de requêtage, pagination serveur (>10k) et agrégation SQL Dataverse.
+    /// 100 % objets C# du SDK Dataverse (QueryExpression + XrmAttributeExpression, zéro XML).
     /// Custom API : test1_QueryDataverse
     /// Entrées    : TableName (requis), Columns, FilterJson, OrderBy, AggregateJson
     /// Sorties    : ResultJson, TotalCount, MoreRecords
@@ -27,18 +27,28 @@ namespace PluginFiltrageDataverse
         private static readonly int LIMITE_MAX_SECURITE = 50000;
         private const int TAILLE_LOT_SERVEUR = 5000;
 
-        private static readonly Dictionary<string, string> Operators =
-            new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+        private static readonly Dictionary<string, ConditionOperator> Operators =
+            new Dictionary<string, ConditionOperator>(StringComparer.OrdinalIgnoreCase)
             {
-                ["eq"] = "eq", ["ne"] = "ne", ["gt"] = "gt", ["ge"] = "ge",
-                ["lt"] = "lt", ["le"] = "le",
-                ["startswith"] = "begins-with", ["endswith"] = "ends-with"
+                ["eq"] = ConditionOperator.Equal,
+                ["ne"] = ConditionOperator.NotEqual,
+                ["gt"] = ConditionOperator.GreaterThan,
+                ["ge"] = ConditionOperator.GreaterEqual,
+                ["lt"] = ConditionOperator.LessThan,
+                ["le"] = ConditionOperator.LessEqual,
+                ["startswith"] = ConditionOperator.BeginsWith,
+                ["endswith"] = ConditionOperator.EndsWith
             };
 
-        private static readonly HashSet<string> Aggregates =
-            new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        private static readonly Dictionary<string, XrmAggregateType> Aggregates =
+            new Dictionary<string, XrmAggregateType>(StringComparer.OrdinalIgnoreCase)
             {
-                "count", "countdistinct", "sum", "avg", "min", "max"
+                ["count"] = XrmAggregateType.Count,
+                ["countdistinct"] = XrmAggregateType.CountColumn,
+                ["sum"] = XrmAggregateType.Sum,
+                ["avg"] = XrmAggregateType.Avg,
+                ["min"] = XrmAggregateType.Min,
+                ["max"] = XrmAggregateType.Max
             };
 
         public void Execute(IServiceProvider serviceProvider)
@@ -60,8 +70,8 @@ namespace PluginFiltrageDataverse
                 var spec = ParseSpec(GetParam("FilterJson"), GetParam("AggregateJson"));
                 bool isAggregate = spec.IsAggregate;
 
-                XElement fetchEl = BuildFetchXml(tableName, GetParam("Columns"), GetParam("OrderBy"), spec, isAggregate);
-                var entities = ExecuteFetch(service, fetchEl, isAggregate, out bool moreRecords);
+                var query = BuildQuery(tableName, GetParam("Columns"), GetParam("OrderBy"), spec, isAggregate);
+                var entities = ExecuteQuery(service, query, isAggregate, out bool moreRecords);
 
                 trace.Trace($"Table={tableName} | Aggregate={isAggregate} | Count={entities.Count} | More={moreRecords}");
 
@@ -77,28 +87,33 @@ namespace PluginFiltrageDataverse
             }
         }
 
-        // --- 1. Construction unifiée de la requête FetchXML (standard ou agrégée) ---
-        private static XElement BuildFetchXml(string tableName, string columns, string orderBy, QuerySpecDto spec, bool isAggregate)
+        // --- 1. Construction 100 % objets SDK (QueryExpression + XrmAttributeExpression) ---
+        private static QueryExpression BuildQuery(string tableName, string columns, string orderBy, QuerySpecDto spec, bool isAggregate)
         {
-            var entityEl = new XElement("entity", new XAttribute("name", tableName));
+            var query = new QueryExpression(tableName);
 
             if (isAggregate)
             {
+                query.ColumnSet = new ColumnSet(false);
+
                 var groups = SplitClean(spec.Distinct).Concat(SplitClean(spec.GroupBy))
                                                       .Distinct(StringComparer.OrdinalIgnoreCase);
                 foreach (string col in groups)
                 {
-                    entityEl.Add(new XElement("attribute",
-                        new XAttribute("name", col),
-                        new XAttribute("alias", col),
-                        new XAttribute("groupby", "true")));
+                    query.ColumnSet.AttributeExpressions.Add(new XrmAttributeExpression
+                    {
+                        AttributeName = col,
+                        Alias = col,
+                        AggregateType = XrmAggregateType.None,
+                        HasGroupBy = true
+                    });
                 }
 
                 foreach (var m in spec.Metrics ?? Enumerable.Empty<MetricDto>())
                 {
                     if (string.IsNullOrWhiteSpace(m?.Op)) continue;
                     string op = m.Op.Trim().ToLowerInvariant();
-                    if (!Aggregates.Contains(op))
+                    if (!Aggregates.TryGetValue(op, out var aggType))
                         throw new InvalidPluginExecutionException($"Agrégation non supportée : '{m.Op}'.");
 
                     string field = string.IsNullOrWhiteSpace(m.Field)
@@ -106,117 +121,105 @@ namespace PluginFiltrageDataverse
                         : m.Field.Trim();
                     string alias = string.IsNullOrWhiteSpace(m.Alias) ? $"{op}_{field}" : m.Alias.Trim();
 
-                    var attr = new XElement("attribute", new XAttribute("name", field), new XAttribute("alias", alias));
                     if (op == "countdistinct")
-                        attr.Add(new XAttribute("aggregate", "countcolumn"), new XAttribute("distinct", "true"));
-                    else
-                        attr.Add(new XAttribute("aggregate", op));
+                        query.Distinct = true;
 
-                    entityEl.Add(attr);
+                    query.ColumnSet.AttributeExpressions.Add(new XrmAttributeExpression
+                    {
+                        AttributeName = field,
+                        Alias = alias,
+                        AggregateType = aggType
+                    });
                 }
             }
             else
             {
                 var cols = SplitClean(columns);
-                if (cols.Length == 0)
-                    entityEl.Add(new XElement("all-attributes"));
-                else
-                    foreach (string col in cols)
-                        entityEl.Add(new XElement("attribute", new XAttribute("name", col)));
+                query.ColumnSet = cols.Length > 0 ? new ColumnSet(cols) : new ColumnSet(true);
             }
 
             if (spec.Conditions != null && spec.Conditions.Count > 0)
-                entityEl.Add(BuildFilterElement(spec));
+                query.Criteria = BuildFilter(spec);
 
             foreach (string item in SplitClean(orderBy))
             {
                 var parts = item.Split(new[] { ' ' }, StringSplitOptions.RemoveEmptyEntries);
-                bool desc = parts.Length > 1 && parts[1].Equals("desc", StringComparison.OrdinalIgnoreCase);
-                entityEl.Add(new XElement("order",
-                    new XAttribute(isAggregate ? "alias" : "attribute", parts[0]),
-                    new XAttribute("descending", desc ? "true" : "false")));
+                var dir = (parts.Length > 1 && parts[1].Equals("desc", StringComparison.OrdinalIgnoreCase))
+                    ? OrderType.Descending
+                    : OrderType.Ascending;
+
+                query.Orders.Add(isAggregate
+                    ? new OrderExpression { Alias = parts[0], OrderType = dir }
+                    : new OrderExpression(parts[0], dir));
             }
 
-            var fetchEl = new XElement("fetch", entityEl);
-            if (isAggregate)
-                fetchEl.SetAttributeValue("aggregate", "true");
-            return fetchEl;
+            return query;
         }
 
-        private static XElement BuildFilterElement(QuerySpecDto spec)
+        private static FilterExpression BuildFilter(QuerySpecDto spec)
         {
-            string logic = string.Equals(spec.Logic, "or", StringComparison.OrdinalIgnoreCase) ? "or" : "and";
-            var filterEl = new XElement("filter", new XAttribute("type", logic));
+            var filter = new FilterExpression(
+                string.Equals(spec.Logic, "or", StringComparison.OrdinalIgnoreCase)
+                    ? LogicalOperator.Or
+                    : LogicalOperator.And);
 
             foreach (var c in spec.Conditions)
             {
                 if (string.IsNullOrWhiteSpace(c?.Field)) continue;
                 string field = c.Field.Trim();
                 string op = (c.Op ?? "eq").Trim().ToLowerInvariant();
-                string val = NormalizeFilterValue(c.Value, c.Type);
 
-                if (Operators.TryGetValue(op, out string fetchOp))
-                    filterEl.Add(new XElement("condition",
-                        new XAttribute("attribute", field),
-                        new XAttribute("operator", fetchOp),
-                        new XAttribute("value", val)));
+                if (Operators.TryGetValue(op, out var condOp))
+                    filter.AddCondition(field, condOp, ConvertValue(c.Value, c.Type));
                 else if (op == "contains")
-                    filterEl.Add(new XElement("condition",
-                        new XAttribute("attribute", field),
-                        new XAttribute("operator", "like"),
-                        new XAttribute("value", $"%{c.Value}%")));
-                else if (op == "null" || op == "notnull")
-                    filterEl.Add(new XElement("condition",
-                        new XAttribute("attribute", field),
-                        new XAttribute("operator", op == "null" ? "null" : "not-null")));
+                    filter.AddCondition(field, ConditionOperator.Like, $"%{c.Value}%");
+                else if (op == "null")
+                    filter.AddCondition(field, ConditionOperator.Null);
+                else if (op == "notnull")
+                    filter.AddCondition(field, ConditionOperator.NotNull);
                 else if (op == "in")
                 {
                     var list = (c.Values != null && c.Values.Count > 0) ? c.Values : SplitClean(c.Value).ToList();
                     if (list.Count > 0)
-                    {
-                        var condEl = new XElement("condition", new XAttribute("attribute", field), new XAttribute("operator", "in"));
-                        foreach (string v in list) condEl.Add(new XElement("value", NormalizeFilterValue(v, c.Type)));
-                        filterEl.Add(condEl);
-                    }
+                        filter.AddCondition(field, ConditionOperator.In, list.Select(v => ConvertValue(v, c.Type)).ToArray());
                 }
                 else
                     throw new InvalidPluginExecutionException($"Opérateur non supporté : '{c.Op}'.");
             }
-            return filterEl;
+            return filter;
         }
 
-        private static string NormalizeFilterValue(string val, string type)
-        {
-            if (val == null) return "";
-            if (string.Equals(type, "bool", StringComparison.OrdinalIgnoreCase) ||
-                string.Equals(type, "boolean", StringComparison.OrdinalIgnoreCase))
-                return bool.TryParse(val, out bool b) ? (b ? "1" : "0") : val;
-            return val;
-        }
+        private static object ConvertValue(string val, string type) =>
+            val == null ? null : (type ?? "string").Trim().ToLowerInvariant() switch
+            {
+                "int" or "integer" or "optionset" => int.Parse(val, CultureInfo.InvariantCulture),
+                "decimal" or "money" => decimal.Parse(val, CultureInfo.InvariantCulture),
+                "double" or "float" => double.Parse(val, CultureInfo.InvariantCulture),
+                "bool" or "boolean" => bool.Parse(val),
+                "date" or "datetime" => DateTime.Parse(val, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind),
+                "guid" or "lookup" => Guid.Parse(val),
+                _ => (object)val
+            };
 
         // --- 2. Exécution & boucle serveur PagingCookie (> 5 000 / > 10 000 lignes) ---
-        private static List<Entity> ExecuteFetch(IOrganizationService service, XElement fetchEl, bool isAggregate, out bool moreRecords)
+        private static List<Entity> ExecuteQuery(IOrganizationService service, QueryExpression query, bool isAggregate, out bool moreRecords)
         {
             if (isAggregate || ACTIVER_PAGINATION)
             {
                 if (!isAggregate)
-                {
-                    fetchEl.SetAttributeValue("page", NUMERO_PAGE_DEFAUT);
-                    fetchEl.SetAttributeValue("count", TAILLE_PAGE);
-                }
-                var res = service.RetrieveMultiple(new FetchExpression(fetchEl.ToString(SaveOptions.DisableFormatting)));
+                    query.PageInfo = new PagingInfo { PageNumber = NUMERO_PAGE_DEFAUT, Count = TAILLE_PAGE };
+
+                var res = service.RetrieveMultiple(query);
                 moreRecords = res.MoreRecords;
                 return res.Entities.ToList();
             }
 
             var results = new List<Entity>();
-            int page = 1;
-            fetchEl.SetAttributeValue("page", page);
-            fetchEl.SetAttributeValue("count", Math.Min(TAILLE_LOT_SERVEUR, LIMITE_MAX_SECURITE));
+            query.PageInfo = new PagingInfo { PageNumber = 1, Count = Math.Min(TAILLE_LOT_SERVEUR, LIMITE_MAX_SECURITE) };
 
             while (true)
             {
-                var batch = service.RetrieveMultiple(new FetchExpression(fetchEl.ToString(SaveOptions.DisableFormatting)));
+                var batch = service.RetrieveMultiple(query);
                 results.AddRange(batch.Entities);
 
                 if (!batch.MoreRecords)
@@ -233,10 +236,9 @@ namespace PluginFiltrageDataverse
                     return results;
                 }
 
-                page++;
-                fetchEl.SetAttributeValue("page", page);
-                fetchEl.SetAttributeValue("paging-cookie", batch.PagingCookie);
-                fetchEl.SetAttributeValue("count", Math.Min(TAILLE_LOT_SERVEUR, LIMITE_MAX_SECURITE - results.Count));
+                query.PageInfo.PageNumber++;
+                query.PageInfo.PagingCookie = batch.PagingCookie;
+                query.PageInfo.Count = Math.Min(TAILLE_LOT_SERVEUR, LIMITE_MAX_SECURITE - results.Count);
             }
         }
 
@@ -359,7 +361,6 @@ namespace PluginFiltrageDataverse
             [DataMember(Name = "distinct")] public string Distinct { get; set; }
             [DataMember(Name = "groupBy")] public string GroupBy { get; set; }
             [DataMember(Name = "metrics")] public List<MetricDto> Metrics { get; set; }
-            // Raccourci filtre unique {"field":"...", "op":"...", "value":"..."}
             [DataMember(Name = "field")] public string Field { get; set; }
             [DataMember(Name = "op")] public string Op { get; set; }
             [DataMember(Name = "value")] public string Value { get; set; }
